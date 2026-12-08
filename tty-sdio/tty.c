@@ -89,6 +89,14 @@ static bool is_dumped;
 static bool is_user_debug;
 bt_host_data_dump *data_dump;
 
+/*
+ * ttyBT0 and ttyBT1 share data_dump and the sitm state, and the tty core
+ * calls open and close once for each file. Only the first open allocates
+ * them, and only the last close frees them.
+ */
+static DEFINE_MUTEX(mtty_open_lock);
+static unsigned int mtty_open_count;
+
 static ssize_t dumpmem_store(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count)
 {
@@ -369,8 +377,7 @@ static int mtty_open(struct tty_struct *tty, struct file *filp)
 {
 	struct mtty_device *mtty = NULL;
 	struct tty_driver *driver = NULL;
-	data_dump = (bt_host_data_dump *)vmalloc(sizeof(bt_host_data_dump));
-	memset(data_dump, 0, sizeof(bt_host_data_dump));
+
 	if (tty == NULL) {
 		pr_err("mtty open input tty is NULL!\n");
 		return -ENOMEM;
@@ -386,10 +393,17 @@ static int mtty_open(struct tty_struct *tty, struct file *filp)
 	mtty->tty = tty;
 	tty->driver_data = (void *)mtty;
 
-	atomic_set(&mtty->state, MTTY_STATE_OPEN);
-	que_task = 0;
-	que_sche = 0;
-	sitm_ini();
+	mutex_lock(&mtty_open_lock);
+	if (mtty_open_count == 0) {
+		data_dump = (bt_host_data_dump *)vmalloc(sizeof(bt_host_data_dump));
+		memset(data_dump, 0, sizeof(bt_host_data_dump));
+		atomic_set(&mtty->state, MTTY_STATE_OPEN);
+		que_task = 0;
+		que_sche = 0;
+		sitm_ini();
+	}
+	mtty_open_count++;
+	mutex_unlock(&mtty_open_lock);
 	pr_info("mtty_open device success!\n");
 	return 0;
 }
@@ -408,13 +422,17 @@ static void mtty_close(struct tty_struct *tty, struct file *filp)
 		return;
 	}
 
-	atomic_set(&mtty->state, MTTY_STATE_CLOSE);
-	sitm_cleanup();
+	mutex_lock(&mtty_open_lock);
+	if (--mtty_open_count == 0) {
+		atomic_set(&mtty->state, MTTY_STATE_CLOSE);
+		sitm_cleanup();
 
-	if (data_dump != NULL) {
-		vfree(data_dump);
-		data_dump = NULL;
+		if (data_dump != NULL) {
+			vfree(data_dump);
+			data_dump = NULL;
+		}
 	}
+	mutex_unlock(&mtty_open_lock);
 	pr_info("mtty_close device success !\n");
 }
 
